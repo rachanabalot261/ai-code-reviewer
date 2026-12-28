@@ -1,138 +1,158 @@
+"""Checks claims about pure functions with Z3.
+
+Without a specification: can a division by zero happen, can an assert fail?
+With a specification (JSON, from a file or from a model): does the claim hold for all inputs?
+"""
 from __future__ import annotations
-import os, sys, json, subprocess, tempfile, ast
-from dotenv import load_dotenv
-from openai import OpenAI
-from src.models import Z3PropertyJSON, Z3Result
+import json
+
+import z3
+from pydantic import ValidationError
+
+from src import llm
+from src.detector.patterns import masked
+from src.formal.compiler import FunctionModel, Unsupported, compile_expression, translate
 from src.formal.purity import check_purity
-from src.prompts import Z3_PROPERTY_SYSTEM, Z3_PROPERTY_USER
+from src.models import Z3PropertyJSON, Z3Result
+from src.prompts import Z3_PROPERTY_SYSTEM, Z3_PROPERTY_USER, wrap_untrusted
+from src.source import FunctionUnit
 
-load_dotenv()
-_client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
-MODEL = "gpt-5.4-mini"
-
-
-class _BoolOpToZ3(ast.NodeTransformer):
-    """Z3 symbolic booleans cannot use Python's and/or/not keywords directly -
-    they raise on the implicit truthiness check Python tries internally.
-    This rewrites them into Z3's And()/Or()/Not() function calls."""
-    def visit_BoolOp(self, node):
-        self.generic_visit(node)
-        func_name = "And" if isinstance(node.op, ast.And) else "Or"
-        return ast.Call(func=ast.Name(id=func_name, ctx=ast.Load()), args=node.values, keywords=[])
-
-    def visit_UnaryOp(self, node):
-        self.generic_visit(node)
-        if isinstance(node.op, ast.Not):
-            return ast.Call(func=ast.Name(id="Not", ctx=ast.Load()), args=[node.operand], keywords=[])
-        return node
+TIMEOUT_MS = 10_000
+z3.set_param("memory_max_size", 1500)  # MB. A hard formula must not take the whole computer.
 
 
-def _normalize_ops(expr: str) -> str:
-    """LLMs sometimes emit C-style operators (&&, ||, !) instead of Python's
-    and/or/not. Normalize before AST parsing."""
-    return (
-        expr.replace("&&", " and ").replace("||", " or ")
-        .replace("!=", "<<NEQ>>").replace("!", " not ").replace("<<NEQ>>", "!=")
-    )
-
-
-def _compile_expr(expr: str) -> str:
-    """Full pipeline: normalize C-style ops, then rewrite Python bool
-    keywords into Z3 function calls. This is the deterministic compiler
-    step - the LLM only ever produces the JSON IR, never raw Z3 code."""
-    tree = ast.parse(_normalize_ops(expr).strip(), mode="eval")
-    tree = _BoolOpToZ3().visit(tree)
-    ast.fix_missing_locations(tree)
-    return ast.unparse(tree)
-
-
-def _to_z3(prop: Z3PropertyJSON) -> str:
-    lines = ["from z3 import *", "s = Solver()", "s.set('timeout', 10000)", ""]
-    for v in prop.variables:
-        n, t = v["name"], v.get("type", "int")
-        if t == "int":
-            lines.append(f"{n} = Int('{n}')")
-            if "min" in v:
-                lines.append(f"s.add({n} >= {v['min']})")
-            if "max" in v:
-                lines.append(f"s.add({n} <= {v['max']})")
-        elif t == "real":
-            lines.append(f"{n} = Real('{n}')")
-        elif t == "bool":
-            lines.append(f"{n} = Bool('{n}')")
-    lines.append("")
-    for c in prop.constraints:
-        lines.append(f"s.add({_compile_expr(c)})")
-    assertion = _compile_expr(prop.assertion)
-    lines += [
-        "", f"s.add(Not({assertion}))", "",
-        "r = s.check()",
-        "if r == sat:",
-        "  m = s.model()",
-        "  ce = {str(d): str(m[d]) for d in m.decls()}",
-        "  print('COUNTEREXAMPLE')",
-        "  import json; print(json.dumps(ce))",
-        "elif r == unsat: print('PROVED')",
-        "else: print('TIMEOUT')",
-    ]
-    return "\n".join(lines)
-
-
-def verify(code: str) -> Z3Result | None:
-    if not check_purity(code).is_pure:
-        return None
+def verify(unit: FunctionUnit, specs: list[Z3PropertyJSON] = [], ask_model: bool = False) -> list[Z3Result]:
+    """All results for one function. An empty list: Z3 has nothing to say about it."""
+    own_specs = [s for s in specs if s.function == unit.name]
+    purity = check_purity(unit.node)
+    if not purity.is_pure:
+        return [_result(unit, s, "UNSUPPORTED", f"the function is not pure: {purity.reasons[0]}") for s in own_specs]
+    if own_specs:
+        return [r for spec in own_specs for r in _check(unit, spec)]
 
     try:
-        response = _client.chat.completions.create(
-            model=MODEL,
-            messages=[
-                {"role": "system", "content": Z3_PROPERTY_SYSTEM},
-                {"role": "user", "content": Z3_PROPERTY_USER.format(code=code)},
-            ],
-        )
-        raw = response.choices[0].message.content.strip()
-        if raw.startswith("`"):
-            raw = "\n".join(raw.split("\n")[1:-1])
-        prop = Z3PropertyJSON.model_validate(json.loads(raw))
-    except Exception as e:
-        return Z3Result(property_name="unknown", status="ERROR",
-                         human_readable=f"Property generation failed: {e}")
-
-    try:
-        z3_script = _to_z3(prop)
-    except Exception as e:
-        return Z3Result(property_name=prop.property_name, status="ERROR",
-                         human_readable=f"Expression compilation failed: {e}")
-
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-        f.write(z3_script)
-        sp = f.name
-    try:
-        p = subprocess.run([sys.executable, sp], capture_output=True, text=True, timeout=15)
-        out = p.stdout.strip()
-        if out.startswith("PROVED"):
-            return Z3Result(property_name=prop.property_name, status="PROVED",
-                             human_readable=f"Z3 proved: '{prop.assertion}' holds for ALL valid inputs.")
-        elif out.startswith("COUNTEREXAMPLE"):
-            ls = out.split("\n")
-            ce = json.loads(ls[1]) if len(ls) > 1 else {}
-            return Z3Result(property_name=prop.property_name, status="COUNTEREXAMPLE",
-                             counterexample=ce,
-                             human_readable=f"Z3 found: when {ce}, '{prop.assertion}' is VIOLATED.")
-        elif out.startswith("TIMEOUT"):
-            return Z3Result(property_name=prop.property_name, status="TIMEOUT",
-                             human_readable="Z3 timed out - property too complex.")
-        else:
-            return Z3Result(property_name=prop.property_name, status="ERROR",
-                             human_readable=f"Unexpected Z3 output: {out!r} | stderr: {p.stderr[:300]}")
-    except subprocess.TimeoutExpired:
-        return Z3Result(property_name=prop.property_name, status="TIMEOUT",
-                         human_readable="Z3 hard timeout (15s).")
-    except Exception as e:
-        return Z3Result(property_name=prop.property_name, status="ERROR",
-                         human_readable=f"Z3 error: {e}")
-    finally:
+        model = translate(unit)
+    except Unsupported:
+        return []
+    results = [_check_obligations(unit, model, [])] if model.obligations else []
+    if ask_model:
         try:
-            os.unlink(sp)
-        except OSError:
-            pass
+            results.append(_check(unit, _spec_from_model(unit))[-1])
+        except llm.ModelError as e:
+            results.append(Z3Result(function=unit.name, property_name="unknown", status="ERROR",
+                                    human_readable=f"the model wrote no specification: {e}"))
+    return results
+
+
+def load_specs(path: str) -> list[Z3PropertyJSON]:
+    """One specification or a list of them. Each one names its function."""
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    return [Z3PropertyJSON.model_validate(d) for d in (data if isinstance(data, list) else [data])]
+
+
+def _spec_from_model(unit: FunctionUnit) -> Z3PropertyJSON:
+    code = wrap_untrusted(masked(unit.snippet, unit.source))
+    answer = llm.ask_openai(Z3_PROPERTY_SYSTEM, Z3_PROPERTY_USER.format(code=code))
+    try:
+        return Z3PropertyJSON.model_validate(answer | {"function": unit.name})
+    except ValidationError as e:
+        raise llm.ModelError("the specification has the wrong format") from e
+
+
+def _check(unit: FunctionUnit, spec: Z3PropertyJSON) -> list[Z3Result]:
+    """The claim of one specification, and divisions and asserts under its assumptions."""
+    try:
+        model = translate(unit, {v.get("name"): v.get("type") for v in spec.variables})
+        assumptions = [compile_expression(text, model.parameters) for text in _assumptions(spec, model)]
+        claim = _check_claim(unit, model, assumptions, spec)
+        return [_check_obligations(unit, model, assumptions), claim] if model.obligations else [claim]
+    except Unsupported as e:
+        return [_result(unit, spec, "UNSUPPORTED", str(e))]
+    except z3.Z3Exception as e:
+        return [_result(unit, spec, "ERROR", f"Z3: {e}")]
+
+
+def _assumptions(spec: Z3PropertyJSON, model: FunctionModel) -> list[str]:
+    """The limits of the variables and the constraints, all as Python conditions."""
+    conditions = []
+    for v in spec.variables:
+        if v.get("name") not in model.parameters:
+            raise Unsupported(f"the specification names `{v.get('name')}`, which is not a parameter")
+        conditions += [f"{v['name']} {operator} {v[key]}" for key, operator in (("min", ">="), ("max", "<="))
+                       if type(v.get(key)) is int]
+    return conditions + spec.constraints
+
+
+def _check_claim(unit: FunctionUnit, model: FunctionModel, assumptions: list, spec: Z3PropertyJSON) -> Z3Result:
+    """Looks for a call that returns a value for which the claim is false. Calls that raise do not count."""
+    solver = _solver(assumptions)
+    reachable = False
+    for path in model.paths:
+        if path.ending == "raise":
+            continue
+        solver.push()
+        solver.add(path.conditions)
+        reachable = reachable or solver.check() != z3.unsat
+        if path.ending == "return":
+            solver.add(z3.Not(compile_expression(spec.assertion, model.parameters | {"result": path.result})))
+        answer = solver.check()
+        if answer == z3.sat:
+            values = _values(solver.model(), model.parameters)
+            returned = _python_value(solver.model(), path.result) if path.result is not None else None
+            return _result(unit, spec, "COUNTEREXAMPLE",
+                           f"`{spec.assertion}` is false for {_text(values)}: the function returns {returned}", values)
+        if answer == z3.unknown:
+            return _result(unit, spec, "TIMEOUT", f"Z3 found no answer in {TIMEOUT_MS // 1000} seconds")
+        solver.pop()
+    if not reachable:
+        return _result(unit, spec, "VACUOUS", "with these assumptions no call returns a value, so every claim would hold")
+    conditions = " and ".join(_assumptions(spec, model))
+    return _result(unit, spec, "PROVED", f"`{spec.assertion}` holds for every value that the function returns"
+                                         + (f", if {conditions}" if conditions else ""))
+
+
+def _check_obligations(unit: FunctionUnit, model: FunctionModel, assumptions: list) -> Z3Result:
+    name = "no failing division or assert"
+    solver = _solver(assumptions)
+    for o in model.obligations:
+        solver.push()
+        solver.add(o.conditions)
+        solver.add(z3.Not(o.claim))
+        answer = solver.check()
+        if answer == z3.sat:
+            values = _values(solver.model(), model.parameters)
+            return Z3Result(function=unit.name, property_name=name, status="COUNTEREXAMPLE", counterexample=values,
+                            human_readable=f"{o.fails}, for example with {_text(values)}")
+        if answer == z3.unknown:
+            return Z3Result(function=unit.name, property_name=name, status="TIMEOUT",
+                            human_readable=f"Z3 found no answer in {TIMEOUT_MS // 1000} seconds: {o.holds}")
+        solver.pop()
+    checked = "; ".join(dict.fromkeys(o.holds for o in model.obligations))
+    return Z3Result(function=unit.name, property_name=name, status="PROVED",
+                    human_readable=f"for all allowed inputs: {checked}")
+
+
+def _solver(assumptions: list) -> z3.Solver:
+    solver = z3.Solver()
+    solver.set("timeout", TIMEOUT_MS)
+    solver.add(assumptions)
+    return solver
+
+
+def _values(model: z3.ModelRef, parameters: dict[str, z3.ExprRef]) -> dict[str, int | bool]:
+    return {name: _python_value(model, term) for name, term in parameters.items()}
+
+
+def _python_value(model: z3.ModelRef, term: z3.ExprRef) -> int | bool:
+    value = model.eval(term, model_completion=True)
+    return z3.is_true(value) if z3.is_bool(value) else value.as_long()
+
+
+def _text(values: dict) -> str:
+    return ", ".join(f"{name} = {value}" for name, value in values.items()) or "every call"
+
+
+def _result(unit: FunctionUnit, spec: Z3PropertyJSON, status: str, text: str, values: dict | None = None) -> Z3Result:
+    return Z3Result(function=unit.name, property_name=spec.property_name, status=status,
+                    counterexample=values, human_readable=text)

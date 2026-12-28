@@ -1,0 +1,9 @@
+[
+  {
+    "property_name": "a discount never raises the price and never makes it negative",
+    "function": "discount",
+    "variables": [{"name": "price", "type": "int", "min": 0}],
+    "constraints": [],
+    "assertion": "0 <= result and result <= price"
+  }
+]

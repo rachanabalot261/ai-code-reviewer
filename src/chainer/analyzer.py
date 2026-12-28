@@ -1,67 +1,49 @@
 from __future__ import annotations
-import os, json
-from dotenv import load_dotenv
-from openai import OpenAI
-from src.models import Finding, VulnNode, ChainLink, ChainResult, Severity
-from src.prompts import CHAIN_ANALYZER_SYSTEM, CHAIN_ANALYZER_USER
+import json
 
-load_dotenv()
-_client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
-MODEL = "gpt-5.4-mini"
-
-_ORD = {s.value: i for i, s in enumerate(
-    [Severity.INFO, Severity.LOW, Severity.MEDIUM, Severity.HIGH, Severity.CRITICAL]
-)}
+from src import llm
+from src.models import SEVERITY_ORDER, ChainLink, ChainResult, Finding, Severity, VulnNode
+from src.prompts import CHAIN_ANALYZER_SYSTEM, CHAIN_ANALYZER_USER, wrap_untrusted
 
 
 def _upgrade(sevs: list[Severity]) -> Severity:
-    if not sevs:
-        return Severity.LOW
-    mx = max(sevs, key=lambda s: _ORD[s.value])
-    med = sum(1 for s in sevs if s == Severity.MEDIUM)
-    hi = sum(1 for s in sevs if s == Severity.HIGH)
-    if med >= 2 and mx == Severity.MEDIUM:
-        return Severity.HIGH
-    if (hi >= 1 or mx == Severity.HIGH) and len(sevs) >= 2:
+    """Two medium findings that work together are high, two with a high one are critical."""
+    mx = max(sevs, key=SEVERITY_ORDER.get)
+    if len(sevs) >= 2 and mx == Severity.HIGH:
         return Severity.CRITICAL
+    if sevs.count(Severity.MEDIUM) >= 2 and mx == Severity.MEDIUM:
+        return Severity.HIGH
     return mx
 
 
 def analyze_chains(findings: list[Finding], source_code: str) -> list[ChainResult]:
+    """Asks a model which findings can be combined into one attack.
+
+    The model only chooses among the given findings. Their class, severity and place are taken
+    from the findings themselves, not from the answer.
+    """
     if len(findings) < 2:
         return []
-    fj = json.dumps([{
-        "id": f"F{i+1}", "vuln_type": f.vuln_type.value,
-        "severity": f.severity.value, "location": f"line {f.line_start}",
-        "description": f.description,
-    } for i, f in enumerate(findings)], indent=2)
+    nodes = {f"F{i}": VulnNode(id=f"F{i}", vuln_type=f.vuln_type, severity=f.severity,
+                               location=f"line {f.line_start}", description=f.description)
+             for i, f in enumerate(findings, 1)}
     try:
-        response = _client.chat.completions.create(
-            model=MODEL,
-            messages=[
-                {"role": "system", "content": CHAIN_ANALYZER_SYSTEM},
-                {"role": "user", "content": CHAIN_ANALYZER_USER.format(
-                    findings_json=fj, source_code=source_code[:3500]
-                )},
-            ],
-        )
-        raw = response.choices[0].message.content.strip()
-        if raw.startswith("`"):
-            raw = "\n".join(raw.split("\n")[1:-1])
-        data = json.loads(raw)
-    except Exception as e:
-        print(f"  [Chain] Failed: {e}")
+        answer = llm.ask_openai(CHAIN_ANALYZER_SYSTEM, CHAIN_ANALYZER_USER.format(
+            findings_json=wrap_untrusted(json.dumps([n.model_dump(mode="json") for n in nodes.values()], indent=1)),
+            code=wrap_untrusted(source_code[:6000])))
+        proposals = answer["chains"]
+    except (llm.ModelError, KeyError):
         return []
+
     results: list[ChainResult] = []
-    for cd in data.get("chains", []):
+    for c in proposals if isinstance(proposals, list) else []:
         try:
-            nodes = [VulnNode(**n) for n in cd.get("chain", [])]
-            links = [ChainLink(**l) for l in cd.get("links", [])]
-            results.append(ChainResult(
-                chain=nodes, links=links,
-                narrative=cd.get("narrative", ""),
-                combined_severity=_upgrade([Severity(n.severity) for n in nodes]),
-            ))
-        except Exception:
-            continue
+            chain = [nodes[i] for i in dict.fromkeys(c["chain"])]
+            links = [ChainLink(**link) for link in c.get("links", [])]
+            narrative = str(c.get("narrative", ""))
+        except (KeyError, TypeError, ValueError):
+            continue  # the model invented a finding or a format
+        if len(chain) >= 2:
+            results.append(ChainResult(chain=chain, links=links, narrative=narrative,
+                                       combined_severity=_upgrade([n.severity for n in chain])))
     return results

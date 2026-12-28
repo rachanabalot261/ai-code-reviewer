@@ -1,105 +1,82 @@
+"""Reads a pull request and writes comments into it."""
 from __future__ import annotations
-import os, hashlib, json
-from github import Github, GithubException
-from src.models import Finding, Severity
+import hashlib
+import os
+import re
+from dataclasses import dataclass
 
-_EMO = {Severity.CRITICAL: "??", Severity.HIGH: "??",
-        Severity.MEDIUM: "??", Severity.LOW: "??", Severity.INFO: "?"}
-DEDUP = ".ai-reviewer-seen.json"
+from github import Auth, Github
+from github.PullRequest import PullRequest
 
+from src.models import FileReport, Finding
+from src.report import markdown_finding, markdown_summary
 
-def _hash(f: Finding, path: str) -> str:
-    return hashlib.sha256(
-        f"{f.vuln_type.value}:{path}:{f.line_start}".encode()
-    ).hexdigest()[:14]
-
-
-def _load() -> set[str]:
-    if os.path.exists(DEDUP):
-        try:
-            with open(DEDUP) as f:
-                return set(json.load(f))
-        except Exception:
-            pass
-    return set()
+MAX_COMMENTS = 20            # the rest is in the summary
+MAX_LENGTH = 60_000          # GitHub allows 65536 characters in one comment
+SUMMARY = "<!-- ai-code-reviewer summary -->"
+KEY = re.compile(r"<!-- ai-code-reviewer ([0-9a-f]{16}) -->")
 
 
-def _save(s: set[str]) -> None:
-    try:
-        with open(DEDUP, "w") as f:
-            json.dump(list(s), f)
-    except Exception:
-        pass
+@dataclass
+class Change:
+    """Line numbers of one changed file."""
+    touched: set[int] | None      # added lines, and the lines next to a removed one. None: the whole file
+    visible: set[int]             # all lines of the diff. Only these can have a comment.
 
 
-def _fmt(f: Finding) -> str:
-    e = _EMO.get(f.severity, "?")
-    return (
-        f"**{e} {f.severity.value} - {f.vuln_type.value}**\n\n"
-        f"{f.description}\n\n"
-        f"**Triggering input:** \{f.triggering_input}\\n\n"
-        f"**Fix:** {f.fix}\n\n"
-        f"<details><summary>Detection details</summary>\n\n"
-        f"Confidence: {f.confidence:.0%}  \n"
-        f"Verified by dual-LLM cross-model adjudication\n"
-        f"</details>"
-    )
+def open_pull_request(repository: str, number: int) -> PullRequest:
+    client = Github(auth=Auth.Token(os.environ["GITHUB_TOKEN"]), per_page=100,
+                    base_url=os.environ.get("GITHUB_API_URL", "https://api.github.com"))
+    return client.get_repo(repository, lazy=True).get_pull(number)
 
 
-def post_inline_comments(
-    repo_name: str, pr_number: int, commit_sha: str,
-    findings_by_file: dict[str, list[Finding]]
-) -> bool:
-    g = Github(os.environ["GITHUB_TOKEN"])
-    repo = g.get_repo(repo_name)
-    pr = repo.get_pull(pr_number)
-    seen = _load()
-    new: set[str] = set()
-    crit = False
-
-    for path, findings in findings_by_file.items():
-        for f in findings:
-            h = _hash(f, path)
-            if h in seen:
-                continue
-            try:
-                pr.create_review_comment(
-                    body=_fmt(f),
-                    commit=repo.get_commit(commit_sha),
-                    path=path,
-                    line=f.line_start,
-                )
-                new.add(h)
-            except GithubException as e:
-                if e.status == 422:
-                    try:
-                        pr.create_issue_comment(
-                            f"**{f.severity.value}** \{path}:{f.line_start}\\n\n" + _fmt(f)
-                        )
-                        new.add(h)
-                    except Exception:
-                        pass
-            if f.severity == Severity.CRITICAL:
-                crit = True
-
-    seen.update(new)
-    _save(seen)
-    return crit
+def changed_files(pull: PullRequest) -> dict[str, Change]:
+    return {f.filename: _parse(f.patch) for f in pull.get_files()
+            if f.filename.endswith(".py") and f.status != "removed"}
 
 
-def block_merge_if_critical(repo_name: str, pr_number: int, narrative: str = "") -> None:
-    g = Github(os.environ["GITHUB_TOKEN"])
-    repo = g.get_repo(repo_name)
-    pr = repo.get_pull(pr_number)
-    body = (
-        "## ?? AI Reviewer - Merge Blocked\n\n"
-        "Critical security vulnerabilities found. "
-        "Resolve all ?? CRITICAL findings before merging.\n\n"
-    )
-    if narrative:
-        body += f"### Attack Chain Identified\n\n{narrative}\n\n"
-    body += "_Emergency override: add label \skip-ai-review\_"
-    try:
-        pr.create_review(body=body, event="REQUEST_CHANGES")
-    except GithubException as e:
-        print(f"  [GitHub] Block failed: {e}")
+def _parse(patch: str | None) -> Change:
+    if not patch:  # the file is very large, or a line in .gitattributes hides the diff
+        return Change(None, set())
+    touched, visible, line = set(), set(), 0
+    for row in patch.split("\n"):
+        if header := re.match(r"@@ -\S+ \+(\d+)", row):
+            line = int(header[1])
+        elif row.startswith("-"):
+            touched |= {line - 1, line}   # a removed check is a change too
+        elif not row.startswith("\\"):    # "\ No newline at end of file"
+            visible.add(line)
+            if row.startswith("+"):
+                touched.add(line)
+            line += 1
+    return Change(touched, visible)
+
+
+def post(pull: PullRequest, head_sha: str, reports: list[FileReport], changes: dict[str, Change]) -> None:
+    """One comment for each new finding, and one summary that is updated with every push."""
+    # The marks of earlier comments. Everybody can write such a mark, so only those of bots count.
+    seen = {key for c in pull.get_review_comments() if c.user.type == "Bot" for key in KEY.findall(c.body)}
+    comments = []
+    for report in reports:
+        for f in report.findings:
+            key = _key(report.filepath, f)
+            if key not in seen and f.line_start in changes[report.filepath].visible:
+                seen.add(key)
+                comments.append({"path": report.filepath, "line": f.line_start, "side": "RIGHT",
+                                 "body": f"{markdown_finding(f)}\n\n<!-- ai-code-reviewer {key} -->"})
+    if comments:
+        # One review instead of single comments: everybody gets one mail, not twenty.
+        pull.create_review(commit=pull.base.repo.get_commit(head_sha), event="COMMENT",
+                           body=f"Security review: {len(comments)} new", comments=comments[:MAX_COMMENTS])
+
+    text = f"{SUMMARY}\n{markdown_summary(reports)}"[:MAX_LENGTH]
+    old = [c for c in pull.get_issue_comments() if c.user.type == "Bot" and c.body.startswith(SUMMARY)]
+    if old:
+        old[0].edit(text)
+    elif any(r.findings or r.error for r in reports):
+        pull.create_issue_comment(text)
+
+
+def _key(path: str, f: Finding) -> str:
+    """The same finding has the same key after the next push, even if its line has moved."""
+    return hashlib.sha256(f"{f.vuln_type.value}:{path}:{f.code}".encode()).hexdigest()[:16]

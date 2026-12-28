@@ -1,139 +1,126 @@
+"""Review of one function by two models, and how their answers are combined."""
 from __future__ import annotations
 import hashlib
 import json
-import os
-from src.sandbox_executor import run_exploit_proof
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
-from src.models import Finding, OrchestratorResult, ReviewResult
-from src.reviewers import gemini_reviewer, groq_reviewer, prefilter
+from src import llm, prompts
+from src.models import SEVERITY_ORDER, Finding, OrchestratorResult, ReviewResult
+from src.reviewers import groq_reviewer, openai_reviewer, prefilter
 from src.reviewers.adjudicator import adjudicate
+from src.source import FunctionUnit
 
-CACHE_DIR = "findings_cache"
-os.makedirs(CACHE_DIR, exist_ok=True)
+# In the folder of the reviewer. A cache inside the reviewed project could be written by its author.
+CACHE_DIR = Path(__file__).resolve().parent.parent / "findings_cache"
+CACHE_VERSION = 2
+
+# Two models often name different lines of the same mistake: the one that builds the query
+# and the one that executes it.
+LINE_TOLERANCE = 3
 
 
-def _cache_key(code: str) -> str:
-    return hashlib.sha256(code.encode()).hexdigest()[:16]
+def _cache_key(snippet: str, ask_first: bool) -> str:
+    """The answer depends on the code, but also on the models and on the prompts."""
+    parts = [CACHE_VERSION, snippet, ask_first, llm.OPENAI_MODEL, llm.GROQ_MODEL, prompts.fingerprint()]
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:32]
 
 
 def _load_cache(key: str) -> OrchestratorResult | None:
-    path = os.path.join(CACHE_DIR, f"{key}.json")
-    if os.path.exists(path):
-        try:
-            with open(path) as f:
-                return OrchestratorResult.model_validate_json(f.read())
-        except Exception:
-            return None
-    return None
+    try:
+        return OrchestratorResult.model_validate_json((CACHE_DIR / f"{key}.json").read_text())
+    except (OSError, ValueError):
+        return None
 
 
 def _save_cache(key: str, result: OrchestratorResult) -> None:
-    path = os.path.join(CACHE_DIR, f"{key}.json")
-    with open(path, "w") as f:
-        f.write(result.model_dump_json())
+    CACHE_DIR.mkdir(exist_ok=True)
+    (CACHE_DIR / f"{key}.json").write_text(result.model_dump_json())
 
 
-def _sig(f: Finding) -> str:
-    """Unique signature for a finding — used for cross-model comparison."""
-    return f"{f.vuln_type.value}:{f.line_start}"
+def is_close(a: Finding, b: Finding) -> bool:
+    return (a.vuln_type == b.vuln_type
+            and a.line_start - b.line_end <= LINE_TOLERANCE
+            and b.line_start - a.line_end <= LINE_TOLERANCE)
 
 
-def analyze(code: str, use_cache: bool = True) -> OrchestratorResult:
+def group(findings: list[Finding]) -> list[Finding]:
+    """Puts findings together that mean the same mistake. `found_by` then names all who saw it."""
+    groups: list[Finding] = []
+    for f in sorted(findings, key=lambda f: (f.vuln_type, f.line_start)):
+        if groups and is_close(groups[-1], f):
+            groups[-1] = _join(groups[-1], f)
+        else:
+            groups.append(f)
+    return groups
+
+
+def _join(a: Finding, b: Finding) -> Finding:
+    """One finding out of two. The text comes from the first one, the severity is the higher one."""
+    return a.model_copy(update={
+        "line_start": min(a.line_start, b.line_start),
+        "line_end": max(a.line_end, b.line_end),
+        "severity": max(a.severity, b.severity, key=SEVERITY_ORDER.get),
+        "found_by": list(dict.fromkeys(a.found_by + b.found_by)),
+        "adjudicated": a.adjudicated if b.adjudicated is None else b.adjudicated,
+    })
+
+
+def analyze(snippet: str, ask_first: bool = False, use_cache: bool = True) -> OrchestratorResult:
     """
-    Full dual-LLM analysis pipeline.
-    1. Check cache — return immediately if code seen before
-    2. Pre-filter — skip if no attack surface detected
-    3. Run Claude + Groq in parallel (halves latency)
-    4. Agree: both found it → HIGH confidence
-    5. Disagree: adjudicate → MEDIUM confidence if confirmed
-    6. Sole: only one model → LOW confidence
-    Returns OrchestratorResult with three confidence tiers.
+    1. Cache: the same code with the same models and prompts is not reviewed twice.
+    2. Pre-filter, only with ask_first=True: is there an attack surface at all?
+    3. Both models review the function in parallel.
+    4. Both found it: agreed.
+       One found it: a third call decides between adjudicated and sole. Sole findings are kept too.
+    An answer with an error is never cached, otherwise a short outage would make code look clean.
     """
-    key = _cache_key(code)
-    if use_cache:
-        cached = _load_cache(key)
-        if cached:
-            return cached
+    key = _cache_key(snippet, ask_first)
+    if use_cache and (cached := _load_cache(key)):
+        return cached
 
-    # Pre-filter: does this even have an attack surface?
-    has_surface, surfaces = prefilter.has_attack_surface(code)
-    if not has_surface:
-        result = OrchestratorResult(
-            agreed_findings=[],
-            adjudicated_findings=[],
-            sole_findings=[],
-            gemini_raw=ReviewResult(findings=[], summary="Skipped — no attack surface"),
-            groq_raw=ReviewResult(findings=[], summary="Skipped — no attack surface"),
-            total_findings=0,
-        )
+    if ask_first and not prefilter.has_attack_surface(snippet):
+        skipped = ReviewResult(summary="Skipped, no attack surface")
+        result = OrchestratorResult(openai_raw=skipped, groq_raw=skipped)
         _save_cache(key, result)
         return result
 
-    # Run both reviewers in parallel — ThreadPoolExecutor handles blocking HTTP
     with ThreadPoolExecutor(max_workers=2) as executor:
-        gemini_future = executor.submit(gemini_reviewer.review, code)
-        groq_future   = executor.submit(groq_reviewer.review, code)
-        gemini_result = gemini_future.result()
-        groq_result   = groq_future.result()
+        first = executor.submit(openai_reviewer.review, snippet)
+        second = executor.submit(groq_reviewer.review, snippet)
+        result = OrchestratorResult(openai_raw=first.result(), groq_raw=second.result())
 
-    gemini_sigs = {_sig(f): f for f in gemini_result.findings}
-    groq_sigs   = {_sig(f): f for f in groq_result.findings}
+    for finding in group(result.openai_raw.findings + result.groq_raw.findings):
+        if len(finding.found_by) > 1:
+            result.agreed_findings.append(finding)
+            continue
+        answer = adjudicate(snippet, finding)
+        result.adjudication_errors += answer.errored
+        finding.adjudicated = None if answer.errored else answer.is_real
+        (result.adjudicated_findings if answer.is_real else result.sole_findings).append(finding)
 
-    agreed:      list[Finding] = []
-    adjudicated: list[Finding] = []
-    sole:        list[Finding] = []
-    adj_sigs:    set[str]      = set()
-    adjudication_errors: int   = 0 
-
-    # Agreed findings: both models found it — highest confidence
-    for sig, finding in gemini_sigs.items():
-        if sig in groq_sigs:
-            agreed.append(finding)
-
-    # Gemini-only findings: adjudicate
-    for sig, finding in gemini_sigs.items():
-        if sig not in groq_sigs:
-            adj = adjudicate(code, finding, "gemini")
-            if adj.errored:
-                adjudication_errors += 1
-            if adj.correct_model in ("gemini", "both_right"):
-                adjudicated.append(finding)
-                adj_sigs.add(sig)
-
-    # Groq-only findings: adjudicate
-    for sig, finding in groq_sigs.items():
-        if sig not in gemini_sigs:
-            adj = adjudicate(code, finding, "groq")
-            if adj.errored:
-                adjudication_errors += 1
-            if adj.correct_model in ("groq", "both_right"):
-                adjudicated.append(finding)
-                adj_sigs.add(sig)
-
-    # Sole findings: adjudication said wrong but preserve at LOW confidence
-    for sig, finding in gemini_sigs.items():
-        if sig not in groq_sigs and sig not in adj_sigs:
-            sole.append(finding)
-
-    exploit_proofs = []
-    for finding in agreed + adjudicated:
-        if finding.vuln_type.value != "HARDCODED_SECRET":
-            proof = run_exploit_proof(code, finding)
-            exploit_proofs.append(proof)
-
-    total = len(agreed) + len(adjudicated) + len(sole)
-    total = len(agreed) + len(adjudicated) + len(sole)
-
-    result = OrchestratorResult(
-        agreed_findings=agreed,
-        adjudicated_findings=adjudicated,
-        sole_findings=sole,
-        gemini_raw=gemini_result,
-        groq_raw=groq_result,
-        total_findings=total,
-        adjudication_errors=adjudication_errors,
-        exploit_proofs=exploit_proofs,
-    )
-    _save_cache(key, result)
+    if not result.has_error:
+        _save_cache(key, result)
     return result
+
+
+def merge(static: list[Finding], result: OrchestratorResult, unit: FunctionUnit) -> list[Finding]:
+    """Adds the findings of the models to those of the patterns.
+
+    A pattern hit always stays, with its own text and at least its own severity. If models saw
+    the same mistake, they are added to `found_by`.
+    """
+    merged = list(static)
+    for f in result.findings:
+        f = f.model_copy(update={
+            "function": unit.name,
+            "line_start": unit.file_line(f.line_start),
+            "line_end": unit.file_line(max(f.line_start, f.line_end)),
+        })
+        same = [i for i, s in enumerate(merged) if "pattern" in s.found_by and is_close(s, f)]
+        for i in same:
+            merged[i] = _join(merged[i], f).model_copy(update={
+                "line_start": merged[i].line_start, "line_end": merged[i].line_end})
+        if not same:
+            merged.append(f)
+    return sorted(merged, key=lambda f: f.line_start)
